@@ -898,3 +898,55 @@ it("takes no copy again when the database was replaced, its WAL came or went, or
     expect(unchanged.outcome).toBeInstanceOf(AgyUnavailable);
   } finally { rmSync(dir, { recursive: true, force: true }); forgetAgyState(); }
 });
+
+it("keeps revision stable across index cache eviction on unchanged or appended ledgers, and rotates it on rewind or rewrite", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "agy-revision-eviction-")));
+  try {
+    const step = (index: number, type: string, content: string) => `${JSON.stringify({ step_index: index, type, status: "DONE", content })}\n`;
+    const makeSession = (name: string, lines: string, stepIds: number[]) => {
+      const transcript = join(dir, "brain", name, ".system_generated", "logs", "transcript_full.jsonl");
+      const dbPath = agyDatabasePath(transcript);
+      mkdirSync(dirname(dbPath), { recursive: true });
+      mkdirSync(dirname(transcript), { recursive: true });
+      fs.writeFileSync(transcript, lines);
+      const db = new Database(dbPath);
+      try {
+        db.exec(`CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 3); INSERT INTO steps(idx) VALUES ${stepIds.map((id) => `(${id})`).join(",")};`);
+      } finally { db.close(); }
+      return { transcript, dbPath };
+    };
+
+    const target = makeSession("s0", step(0, "USER_INPUT", "hello") + step(1, "PLANNER_RESPONSE", "world"), [0, 1]);
+    // Enough distinct sessions to evict s0 from the bounded index cache (> MAX_INDEXES = 64).
+    const others = Array.from({ length: 66 }, (_, i) => makeSession(`other-${i}`, step(0, "USER_INPUT", `msg-${i}`), [0]));
+    const evictTarget = async () => {
+      for (const other of others) await withAgyHistory(other.transcript, (projection) => projection.revision);
+    };
+
+    const rev0 = await withAgyHistory(target.transcript, (projection) => projection.revision);
+
+    // 1. Evicted and re-scanned with identical file: revision stays identical.
+    await evictTarget();
+    expect(await withAgyHistory(target.transcript, (projection) => projection.revision)).toBe(rev0);
+
+    // 2. Evicted and appended while out of cache: revision still stays identical.
+    await evictTarget();
+    fs.appendFileSync(target.transcript, step(2, "USER_INPUT", "follow up") + step(3, "PLANNER_RESPONSE", "done"));
+    const dbAppend = new Database(target.dbPath);
+    try { dbAppend.exec("INSERT INTO steps(idx) VALUES (2), (3);"); } finally { dbAppend.close(); }
+    expect(await withAgyHistory(target.transcript, (projection) => projection.revision)).toBe(rev0);
+
+    // 3. Evicted and DB-rewound while out of cache: revision must rotate.
+    await evictTarget();
+    const dbRewind = new Database(target.dbPath);
+    try { dbRewind.exec("DELETE FROM steps WHERE idx = 3;"); } finally { dbRewind.close(); }
+    const revAfterRewind = await withAgyHistory(target.transcript, (projection) => projection.revision);
+    expect(revAfterRewind).not.toBe(rev0);
+
+    // 4. Evicted and rewritten in place while out of cache: revision must rotate again.
+    await evictTarget();
+    fs.writeFileSync(target.transcript, step(0, "USER_INPUT", "rewritten prompt") + step(1, "PLANNER_RESPONSE", "rewritten reply") + step(2, "USER_INPUT", "extra"));
+    const revAfterRewrite = await withAgyHistory(target.transcript, (projection) => projection.revision);
+    expect(revAfterRewrite).not.toBe(revAfterRewind);
+  } finally { rmSync(dir, { recursive: true, force: true }); forgetAgyState(); }
+});

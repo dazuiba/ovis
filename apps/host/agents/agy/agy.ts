@@ -33,12 +33,22 @@ const record = (value: unknown): Record<string, unknown> => value !== null && ty
 export class AgyUnavailable extends Error { constructor() { super("Agy history is unavailable"); } }
 interface StepModel { model: string; reasoning_effort: string | null; source: "settings" | "planner" }
 interface Step { index: number; start: number; end: number; type: string; status: string; digest: string; activity?: "working" | "idle" | undefined; model?: StepModel | undefined; compact?: true | undefined }
-interface Index { identity: string; size: number; changed: string; scanned: number; prefix: Hash; revision: string; steps: Step[]; visible: Step[]; retired: Set<number> }
+interface RetainedRevision { identity: string; scanned: number; prefixDigest: string; visibleCount: number; visibleDigest: string; revision: string }
+interface Index { identity: string; size: number; changed: string; scanned: number; prefix: Hash; revision: string; steps: Step[]; visible: Step[]; retired: Set<number>; retained?: { revision: string; visibleCount: number; visibleDigest: string } | undefined }
+const MAX_INDEXES = 64;
+const MAX_REVISIONS = 512;
 const indexes = new Map<string, Index>();
+const revisions = new Map<string, RetainedRevision>();
 const catalogs = new Map<string, { key: string; rows: AgyCatalogRows }>();
 const MAX_CATALOGS = 32;
 export function forgetAgyState(path?: string): void {
-  if (path === undefined) { indexes.clear(); catalogs.clear(); pendings.clear(); } else { indexes.delete(path); catalogs.delete(agyDatabasePath(path)); pendings.delete(agyDatabasePath(path)); }
+  if (path === undefined) { indexes.clear(); revisions.clear(); catalogs.clear(); pendings.clear(); } else { indexes.delete(path); revisions.delete(path); catalogs.delete(agyDatabasePath(path)); pendings.delete(agyDatabasePath(path)); }
+}
+
+function visibleRangesDigest(steps: readonly Step[], count = steps.length): string {
+  const digest = createHash("sha256");
+  for (let i = 0; i < count; i++) digest.update(`${steps[i]!.start}:${steps[i]!.end}\n`);
+  return digest.digest("hex");
 }
 
 export function agyDatabasePath(path: string): string {
@@ -255,11 +265,18 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
     if (verified.size !== stat.size || verified.mtimeMs !== stat.mtimeMs || verified.ctimeMs !== stat.ctimeMs) throw new LedgerMoved();
     if (prefix.digest("hex") !== index.prefix.copy().digest("hex")) index = undefined;
   }
+  let checkPrev: RetainedRevision | undefined;
+  let prefixMatched = false;
   if (!index || index.identity !== identity || stat.size < index.size || (stat.size === index.size && changed !== index.changed)) {
+    const prev = revisions.get(path);
+    if (prev !== undefined && prev.identity === identity && stat.size >= prev.scanned) {
+      checkPrev = prev;
+      prefixMatched = prev.scanned === 0;
+    }
     index = { identity, size: stat.size, changed, scanned: 0, prefix: createHash("sha256"), revision: randomUUID(), steps: [], visible: [], retired: new Set() };
   }
   index.size = stat.size; index.changed = changed;
-  remember(indexes, path, index, 16);
+  remember(indexes, path, index, MAX_INDEXES);
   let position = index.scanned;
   let carry: Buffer[] = [];
   let carried = 0;
@@ -309,6 +326,9 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
       }
       index.prefix.update(rawLine);
       index.scanned = lineEnd;
+      if (checkPrev !== undefined && lineEnd === checkPrev.scanned && index.prefix.copy().digest("hex") === checkPrev.prefixDigest) {
+        prefixMatched = true;
+      }
       start = newline + 1;
     }
     if (start < bytes.length) { carry.push(bytes.subarray(start)); carried += bytes.length - start; }
@@ -316,11 +336,14 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
     position += read;
   }
   if (position < stat.size) throw new AgyUnavailable();
+  if (checkPrev !== undefined && prefixMatched) {
+    index.retained = { revision: checkPrev.revision, visibleCount: checkPrev.visibleCount, visibleDigest: checkPrev.visibleDigest };
+  }
   return index;
 }
 
 /** The scanned steps the catalog keeps, read after the scan as Agy writes the ledger first. */
-function agyReduce(index: Index, { indices: catalog, stopped }: { indices: Set<number>; stopped: number | null }): AgyProjection {
+function agyReduce(path: string, index: Index, { indices: catalog, stopped }: { indices: Set<number>; stopped: number | null }): AgyProjection {
   // Native idle rewind updates the DB before any replacement ledger lines arrive.
   // DB-only steps are normal; equality or a strict prefix would reject healthy logs.
   const physicalStarts = new Set(index.steps.map((step) => step.start));
@@ -328,8 +351,24 @@ function agyReduce(index: Index, { indices: catalog, stopped }: { indices: Set<n
   for (const step of index.visible) if (!catalog.has(step.index) && physicalStarts.has(step.start)) index.retired.add(step.start);
   const retained = index.steps.filter((step) => catalog.has(step.index) && !index.retired.has(step.start));
   const visible = retained.at(-1)?.status !== "DONE" ? retained.slice(0, -1) : retained;
-  if (index.visible.some((step, at) => visible[at]?.start !== step.start || visible[at]?.end !== step.end)) index.revision = randomUUID();
+  if (index.retained !== undefined) {
+    const prev = index.retained;
+    index.retained = undefined;
+    if (visible.length >= prev.visibleCount && visibleRangesDigest(visible, prev.visibleCount) === prev.visibleDigest) {
+      index.revision = prev.revision;
+    }
+  } else if (index.visible.some((step, at) => visible[at]?.start !== step.start || visible[at]?.end !== step.end)) {
+    index.revision = randomUUID();
+  }
   index.visible = visible;
+  remember(revisions, path, {
+    identity: index.identity,
+    scanned: index.scanned,
+    prefixDigest: index.prefix.copy().digest("hex"),
+    visibleCount: visible.length,
+    visibleDigest: visibleRangesDigest(visible),
+    revision: index.revision,
+  }, MAX_REVISIONS);
   const segments: AgyProjection["segments"] = [];
   const promptStarts: number[] = [], indices: number[] = [];
   let length = 0;
@@ -391,9 +430,9 @@ async function agyHistoryRead<T>(path: string, read: (projection: AgyProjection,
     const index = await agyScan(path, fd);
     const catalog = await agyCatalogOffThread(path);
     if (indexes.get(path) !== index) {
-      remember(indexes, path, index, 16);
+      remember(indexes, path, index, MAX_INDEXES);
     }
-    const projection = agyReduce(index, catalog);
+    const projection = agyReduce(path, index, catalog);
     const result = read(projection, fd);
     const current = await agyCatalogOffThread(path);
     if (realpathSync(path) !== path) throw authorized !== undefined ? new ConversationReadPending() : new AgyUnavailable();
