@@ -33,8 +33,8 @@ const record = (value: unknown): Record<string, unknown> => value !== null && ty
 export class AgyUnavailable extends Error { constructor() { super("Agy history is unavailable"); } }
 interface StepModel { model: string; reasoning_effort: string | null; source: "settings" | "planner" }
 interface Step { index: number; start: number; end: number; type: string; status: string; digest: string; activity?: "working" | "idle" | undefined; model?: StepModel | undefined; compact?: true | undefined }
-interface RetainedRevision { identity: string; scanned: number; prefixDigest: string; visibleCount: number; visibleDigest: string; revision: string }
-interface Index { identity: string; size: number; changed: string; scanned: number; prefix: Hash; revision: string; steps: Step[]; visible: Step[]; retired: Set<number>; retained?: { revision: string; visibleCount: number; visibleDigest: string } | undefined }
+interface RetainedRevision { identity: string; scanned: number; prefixDigest: string; visibleCount: number; visibleDigest: string; retired: number[]; revision: string }
+interface Index { identity: string; size: number; changed: string; scanned: number; prefix: Hash; revision: string; steps: Step[]; visible: Step[]; retired: Set<number>; pendingRetain?: { prev: RetainedRevision; prefixMatched: boolean } | undefined; retained?: { revision: string; visibleCount: number; visibleDigest: string } | undefined }
 const MAX_INDEXES = 64;
 const MAX_REVISIONS = 512;
 const indexes = new Map<string, Index>();
@@ -265,15 +265,12 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
     if (verified.size !== stat.size || verified.mtimeMs !== stat.mtimeMs || verified.ctimeMs !== stat.ctimeMs) throw new LedgerMoved();
     if (prefix.digest("hex") !== index.prefix.copy().digest("hex")) index = undefined;
   }
-  let checkPrev: RetainedRevision | undefined;
-  let prefixMatched = false;
   if (!index || index.identity !== identity || stat.size < index.size || (stat.size === index.size && changed !== index.changed)) {
     const prev = revisions.get(path);
-    if (prev !== undefined && prev.identity === identity && stat.size >= prev.scanned) {
-      checkPrev = prev;
-      prefixMatched = prev.scanned === 0;
-    }
-    index = { identity, size: stat.size, changed, scanned: 0, prefix: createHash("sha256"), revision: randomUUID(), steps: [], visible: [], retired: new Set() };
+    const pendingRetain = prev !== undefined && prev.identity === identity && stat.size >= prev.scanned
+      ? { prev, prefixMatched: prev.scanned === 0 }
+      : undefined;
+    index = { identity, size: stat.size, changed, scanned: 0, prefix: createHash("sha256"), revision: randomUUID(), steps: [], visible: [], retired: new Set(), pendingRetain };
   }
   index.size = stat.size; index.changed = changed;
   remember(indexes, path, index, MAX_INDEXES);
@@ -326,8 +323,9 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
       }
       index.prefix.update(rawLine);
       index.scanned = lineEnd;
-      if (checkPrev !== undefined && lineEnd === checkPrev.scanned && index.prefix.copy().digest("hex") === checkPrev.prefixDigest) {
-        prefixMatched = true;
+      if (index.pendingRetain !== undefined && lineEnd === index.pendingRetain.prev.scanned && index.prefix.copy().digest("hex") === index.pendingRetain.prev.prefixDigest) {
+        index.pendingRetain.prefixMatched = true;
+        for (const retiredStart of index.pendingRetain.prev.retired) index.retired.add(retiredStart);
       }
       start = newline + 1;
     }
@@ -336,8 +334,12 @@ async function agyScanOnce(path: string, fd: number): Promise<Index> {
     position += read;
   }
   if (position < stat.size) throw new AgyUnavailable();
-  if (checkPrev !== undefined && prefixMatched) {
-    index.retained = { revision: checkPrev.revision, visibleCount: checkPrev.visibleCount, visibleDigest: checkPrev.visibleDigest };
+  if (index.pendingRetain !== undefined) {
+    const { prev, prefixMatched } = index.pendingRetain;
+    index.pendingRetain = undefined;
+    if (prefixMatched) {
+      index.retained = { revision: prev.revision, visibleCount: prev.visibleCount, visibleDigest: prev.visibleDigest };
+    }
   }
   return index;
 }
@@ -367,6 +369,7 @@ function agyReduce(path: string, index: Index, { indices: catalog, stopped }: { 
     prefixDigest: index.prefix.copy().digest("hex"),
     visibleCount: visible.length,
     visibleDigest: visibleRangesDigest(visible),
+    retired: [...index.retired],
     revision: index.revision,
   }, MAX_REVISIONS);
   const segments: AgyProjection["segments"] = [];

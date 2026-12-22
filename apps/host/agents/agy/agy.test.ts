@@ -943,10 +943,43 @@ it("keeps revision stable across index cache eviction on unchanged or appended l
     const revAfterRewind = await withAgyHistory(target.transcript, (projection) => projection.revision);
     expect(revAfterRewind).not.toBe(rev0);
 
+    // 3b. Retired step stays hidden across eviction if catalog re-adds its index before a replacement line arrives.
+    const dbRetire = new Database(target.dbPath);
+    try { dbRetire.exec("DELETE FROM steps WHERE idx = 2;"); } finally { dbRetire.close(); }
+    const revAfterRetire = await withAgyHistory(target.transcript, (projection) => {
+      expect(projection.indices).toEqual([0, 1]);
+      return projection.revision;
+    });
+    expect(revAfterRetire).not.toBe(revAfterRewind);
+    await evictTarget();
+    const dbReadd = new Database(target.dbPath);
+    try { dbReadd.exec("INSERT INTO steps(idx) VALUES (2);"); } finally { dbReadd.close(); }
+    const afterReadd = await withAgyHistory(target.transcript, (projection) => ({
+      indices: projection.indices,
+      revision: projection.revision,
+    }));
+    expect(afterReadd.indices).toEqual([0, 1]);
+    expect(afterReadd.revision).toBe(revAfterRetire);
+
     // 4. Evicted and rewritten in place while out of cache: revision must rotate again.
     await evictTarget();
     fs.writeFileSync(target.transcript, step(0, "USER_INPUT", "rewritten prompt") + step(1, "PLANNER_RESPONSE", "rewritten reply") + step(2, "USER_INPUT", "extra"));
     const revAfterRewrite = await withAgyHistory(target.transcript, (projection) => projection.revision);
-    expect(revAfterRewrite).not.toBe(revAfterRewind);
+    expect(revAfterRewrite).not.toBe(revAfterRetire);
+
+    // 5. Large ledger (> SCAN_BYTES = 32 MiB) spanning multiple scan attempts keeps revision across eviction.
+    const bigPayload = "x".repeat(4 * 1024 * 1024);
+    const bigLines = Array.from({ length: 9 }, (_, i) => step(i, i === 0 ? "USER_INPUT" : "PLANNER_RESPONSE", bigPayload)).join("");
+    const big = makeSession("big", bigLines, Array.from({ length: 9 }, (_, i) => i));
+    const readMultiScan = async () => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try { return await withAgyHistory(big.transcript, (projection) => projection.revision); }
+        catch (error) { if (!(error instanceof AgyUnavailable)) throw error; }
+      }
+      throw new Error("large ledger never finished scanning");
+    };
+    const bigRev0 = await readMultiScan();
+    await evictTarget();
+    expect(await readMultiScan()).toBe(bigRev0);
   } finally { rmSync(dir, { recursive: true, force: true }); forgetAgyState(); }
 });
